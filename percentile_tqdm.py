@@ -22,6 +22,16 @@ import heapq
 from collections import deque
 from tqdm import tqdm
 
+# Time Series Strategies
+SERIES_POOLING = "pooling"
+SERIES_LTTB = "lttb"
+SERIES_VW = "vw"
+
+# Distribution Strategies
+DIST_STRIDE = "stride"
+DIST_POOLING = "pooling"
+DIST_VW = "vw"
+
 
 class PercentileTQDM(tqdm):
   def __init__(
@@ -29,13 +39,15 @@ class PercentileTQDM(tqdm):
     iterable=None,
     window_size=1000,
     history_limit=4000,
+    tail_size=100,
     quantile_range=(0.10, 0.90),
     show_histograms=True,
     compact_report=False,
-    log_scale=False,
+    log_scale=True,
     linear_width=None,
-    enable_vw=False,
-    vw_threshold=2.0,
+    series_strategy=SERIES_POOLING,
+    dist_strategy=DIST_STRIDE,
+    smart_threshold=2.0,
     *args,
     **kwargs,
   ):
@@ -48,35 +60,46 @@ class PercentileTQDM(tqdm):
     # Initialize custom attributes BEFORE super().__init__
     self.window_size = window_size
     self.history_limit = history_limit
+    self.tail_size = tail_size
     self.q_lo, self.q_hi = quantile_range
     self.show_histograms = show_histograms
     self.compact_report = compact_report
     self.log_scale = log_scale
     self.linear_width = linear_width
-    self.enable_vw = enable_vw
-    self.vw_threshold = vw_threshold  # Threshold in s/it (e.g., 2.0 s/it = 0.5 it/s)
+
+    self.series_strategy = series_strategy
+    self.dist_strategy = dist_strategy
+    self.smart_threshold = smart_threshold  # Seconds per iteration threshold
+
     self._analysis_printed = False
 
     self.recent_speeds = deque(maxlen=window_size)
     "Sliding window for responsive averaging (jitter)"
 
-    # Time-Series History: Stores tuples of (min, max, avg)
+    # Time-Series History: Stores tuples of (min, max, avg, weight)
     self.history_series = []
     self.history_timestamps = []
 
-    # Distribution History: Append-only, sorted only on decimation/close
+    # Distribution History: Stores tuples of (value, weight)
+    # This represents the "Body" of the distribution.
     self.history_dist = []
 
-    # Global Extrema Tracking (Ground Truth)
+    # Tail Buffers (Extrema Filtering)
+    # tail_min: Max-Heap of the K smallest values (stores -value to emulate max-heap)
+    self.tail_min_heap = []
+    # tail_max: Min-Heap of the K largest values (stores value)
+    self.tail_max_heap = []
+
+    # Global Extrema Tracking (Absolute Truth)
     self.global_min = float("inf")
     self.global_max = float("-inf")
 
     # Instrumentation / Metadata
     self.total_samples = 0
-    self.stride_offset = 0  # Toggles 0/1 for dithering
-    self.n_compactions = 0
-    self.n_vw_compactions = 0
-    self.decimation_times = []
+    self.stride_offset = 0  # Toggles 0/1 for "dithering"
+
+    # Decimation Log: list of (timestamp, type, duration_sec, len_before, len_after, extra_info)
+    self.decimation_log = []
 
     self.last_update_time = time.time()
     self.start_time = time.time()
@@ -103,56 +126,110 @@ class PercentileTQDM(tqdm):
       self.total_samples += 1
 
       if not self.history_series or (now - self.history_timestamps[-1] >= self.mininterval):
-        # Store as (min, max, avg) tuple for Min-Max-Avg Pooling
-        self.history_series.append((current_speed, current_speed, current_speed))
+        # 1. Update Time Series (min, max, avg, weight)
+        self.history_series.append((current_speed, current_speed, current_speed, 1))
         self.history_timestamps.append(now)
 
-        # Lazy Append for Distribution
-        self.history_dist.append(current_speed)
+        # 2. Update Distribution via Tail Filter Flow
+        # Flow: Input -> TailMin -> TailMax -> Body
+        val_to_max = None
 
+        # Step A: Tail Min (Max-Heap of smallest K)
+        # We store -value. "Max" of heap is smallest negative = largest actual value in the small bucket.
+        neg_val = -current_speed
+        if len(self.tail_min_heap) < self.tail_size:
+          heapq.heappush(self.tail_min_heap, neg_val)
+          # Nothing evicted yet, flow stops
+        else:
+          # Push new, pop largest of the smalls
+          evicted_neg = heapq.heappushpop(self.tail_min_heap, neg_val)
+          val_to_max = -evicted_neg
+
+        # Step B: Tail Max (Min-Heap of largest K)
+        # Only proceeds if something fell out of Tail Min (or if Tail Min wasn't relevant)
+        # Note: If val_to_max is None, it means x was absorbed by Tail Min.
+        val_to_body = None
+
+        if val_to_max is not None:
+          if len(self.tail_max_heap) < self.tail_size:
+            heapq.heappush(self.tail_max_heap, val_to_max)
+          else:
+            # Push new, pop smallest of the larges
+            val_to_body = heapq.heappushpop(self.tail_max_heap, val_to_max)
+
+        # Step C: Body
+        if val_to_body is not None:
+          self.history_dist.append((val_to_body, 1))
+
+        # 3. Trigger Decimation if needed
         if len(self.history_series) > self.history_limit:
           self._decimate_series()
+
+        # history_dist grows slower due to tails absorbing data, check independently
+        if len(self.history_dist) > self.history_limit:
           self._decimate_dist()
 
+  def _is_slow_mode(self):
+    """Check if the process is slow enough to warrant expensive algorithms."""
+    if self.smart_threshold <= 0:
+      return False
+    threshold_speed = 1.0 / self.smart_threshold
+
+    # Check 95th percentile (fastest of the slow?)
+    # Calculating full percentile is expensive here.
+    # Use Global Min as a conservative proxy: if we never dipped below threshold, we aren't "slow".
+    # Or check recent window.
+    if self.recent_speeds:
+      # Check max of recent (if even the fastest recent is slow, we are slow)
+      return max(self.recent_speeds) < threshold_speed
+    return self.global_min < threshold_speed
+
   def _decimate_series(self):
-    """
-    Compresses chronological history.
-    Strategy: Min-Max-Avg Pooling (or VW if enabled and slow).
-    """
+    """Compresses chronological history using selected strategy."""
     t0 = time.perf_counter()
-    self.n_compactions += 1
+    len_before = len(self.history_series)
+    method = self.series_strategy
 
-    # Check if we should use Visvalingam-Whyatt
-    # Trigger only if enabled AND the run contains slow segments (global min speed < 1/threshold)
-    threshold_speed = 1.0 / self.vw_threshold if self.vw_threshold > 0 else 0
-    is_vw = self.enable_vw and self.global_min < threshold_speed
+    # Gating expensive algos
+    if method in (SERIES_VW, SERIES_LTTB) and not self._is_slow_mode():
+      method = SERIES_POOLING
 
-    if is_vw:
-      self.n_vw_compactions += 1
-      self._decimate_series_vw()
-    else:
+    success = False
+    if method == SERIES_LTTB:
+      success = self._decimate_series_lttb()
+    elif method == SERIES_VW:
+      success = self._decimate_series_vw()
+
+    if not success:
+      method = SERIES_POOLING
       self._decimate_series_pooling()
 
     t1 = time.perf_counter()
-    self.decimation_times.append(t1 - t0)
+    len_after = len(self.history_series)
+    self.decimation_log.append((t1, f"Series({method})", t1 - t0, len_before, len_after, ""))
 
   def _decimate_series_pooling(self):
-    """Standard Min-Max-Avg Pooling: Merge adjacent pairs."""
+    """Min-Max-Avg-Weight Pooling."""
     new_data = []
     new_stamps = []
 
-    # Pairwise merge
     for i in range(0, len(self.history_series) - 1, 2):
       d1 = self.history_series[i]
       d2 = self.history_series[i + 1]
 
-      # d = (min, max, avg)
+      # d = (min, max, avg, weight)
       merged_min = min(d1[0], d2[0])
       merged_max = max(d1[1], d2[1])
-      merged_avg = (d1[2] + d2[2]) / 2  # Average of averages
 
-      new_data.append((merged_min, merged_max, merged_avg))
-      new_stamps.append((self.history_timestamps[i] + self.history_timestamps[i + 1]) / 2)
+      w1, w2 = d1[3], d2[3]
+      total_w = w1 + w2
+      # Weighted Average
+      merged_avg = (d1[2] * w1 + d2[2] * w2) / total_w if total_w > 0 else 0
+
+      new_data.append((merged_min, merged_max, merged_avg, total_w))
+
+      t1, t2 = self.history_timestamps[i], self.history_timestamps[i + 1]
+      new_stamps.append((t1 * w1 + t2 * w2) / total_w if total_w > 0 else t1)
 
     if len(self.history_series) % 2:
       new_data.append(self.history_series[-1])
@@ -161,76 +238,116 @@ class PercentileTQDM(tqdm):
     self.history_series = new_data
     self.history_timestamps = new_stamps
 
+  def _decimate_series_lttb(self):
+    """LTTB Decimation."""
+    data = self.history_series
+    times = self.history_timestamps
+    source_len = len(data)
+
+    if source_len < 4:
+      return False  # Need padding
+
+    target_len = source_len // 2
+    if target_len < 3:
+      return False
+
+    every = (source_len - 2) / (target_len - 2)
+
+    new_data = []
+    new_stamps = []
+
+    # Keep first
+    new_data.append(data[0])
+    new_stamps.append(times[0])
+
+    a = 0
+
+    for i in range(target_len - 2):
+      avg_range_start = int((i + 1) * every) + 1
+      avg_range_end = int((i + 2) * every) + 1
+      avg_range_end = min(avg_range_end, source_len)
+
+      avg_x = 0.0
+      avg_y = 0.0
+      avg_count = 0
+
+      for j in range(avg_range_start, avg_range_end):
+        avg_x += times[j]
+        avg_y += data[j][2]
+        avg_count += 1
+
+      if avg_count > 0:
+        avg_x /= avg_count
+        avg_y /= avg_count
+
+      range_start = int(i * every) + 1
+      range_end = int((i + 1) * every) + 1
+      range_end = min(range_end, source_len)
+
+      point_ax = times[a]
+      point_ay = data[a][2]
+
+      max_area = -1.0
+      next_a = range_start
+
+      for j in range(range_start, range_end):
+        area = abs((point_ax - avg_x) * (data[j][2] - point_ay) - (point_ax - times[j]) * (avg_y - point_ay)) * 0.5
+        if area > max_area:
+          max_area = area
+          next_a = j
+
+      a = next_a
+      new_data.append(data[a])
+      new_stamps.append(times[a])
+
+    new_data.append(data[-1])
+    new_stamps.append(times[-1])
+
+    self.history_series = new_data
+    self.history_timestamps = new_stamps
+    return True
+
   def _decimate_series_vw(self):
-    """
-    Visvalingam-Whyatt Decimation.
-    Reduces points by removing those with the smallest effective triangular area.
-    Operates on the 'avg' component of the history tuples.
-    """
-    # 1. Prepare Data
-    data = [d[2] for d in self.history_series]  # Extract Avgs
+    """Visvalingam-Whyatt Decimation (Avg component)."""
+    data = [d[2] for d in self.history_series]
     times = self.history_timestamps
     n = len(data)
     target = n // 2
+    if n < 4:
+      return False
 
-    if n < 3:
-      return  # Cannot decimate triangle
-
-    # 2. Calculate initial areas
-    # area = 0.5 * |x1(y2-y3) + x2(y3-y1) + x3(y1-y2)|
-    # We use time as x, speed as y.
     heap = []
-
-    # Store points as a doubly linked list in an array for O(1) neighbor lookup
-    # left[i], right[i]
     left = list(range(-1, n - 1))
     right = list(range(1, n + 1))
-    # valid flags
     valid = [True] * n
 
     def calc_area(i):
       l, r = left[i], right[i]
       if l == -1 or r == n:
-        return float("inf")  # Keep endpoints
-
-      t1, v1 = times[l], data[l]
-      t2, v2 = times[i], data[i]
-      t3, v3 = times[r], data[r]
-
-      return 0.5 * abs(t1 * (v2 - v3) + t2 * (v3 - v1) + t3 * (v1 - v2))
+        return float("inf")
+      return 0.5 * abs(times[l] * (data[i] - data[r]) + times[i] * (data[r] - data[l]) + times[r] * (data[l] - data[i]))
 
     for i in range(n):
-      area = calc_area(i)
-      heapq.heappush(heap, (area, i))
+      heapq.heappush(heap, (calc_area(i), i))
 
-    # 3. Decimate
-    removed_count = 0
-    while removed_count < (n - target):
+    removed = 0
+    while removed < (n - target) and heap:
       area, idx = heapq.heappop(heap)
-
       if not valid[idx]:
-        continue  # Already removed (lazy delete)
-
-      # Remove idx
+        continue
       valid[idx] = False
-      removed_count += 1
-
+      removed += 1
       l, r = left[idx], right[idx]
-
-      # Update neighbors
       if l != -1:
         right[l] = r
-        # Re-calculate area for l and push
-        new_area = calc_area(l)
-        heapq.heappush(heap, (new_area, l))
-
+        heapq.heappush(heap, (calc_area(l), l))
       if r != n:
         left[r] = l
-        # Re-calculate area for r and push
-        new_area = calc_area(r)
-        heapq.heappush(heap, (new_area, r))
+        heapq.heappush(heap, (calc_area(r), r))
 
-    # 4. Reconstruct
+    if removed == 0:
+      return False
+
     new_series = []
     new_stamps = []
     for i in range(n):
@@ -240,29 +357,176 @@ class PercentileTQDM(tqdm):
 
     self.history_series = new_series
     self.history_timestamps = new_stamps
+    return True
 
   def _decimate_dist(self):
-    """
-    Compresses distribution history.
-    Strategy: Sort -> Keep Ends -> Stride Middle (Alternating Offset).
-    """
+    """Compresses distribution history."""
+    t0 = time.perf_counter()
+    len_before = len(self.history_dist)
+    method = self.dist_strategy
+
+    # Sort Body (value, weight) - Python sorts tuples by element 0 (value) by default
     self.history_dist.sort()
 
-    if len(self.history_dist) < 3:
+    if len(self.history_dist) < 4:
       return
 
-    # Keep exact extrema
-    start_val = self.history_dist[0]
-    end_val = self.history_dist[-1]
+    if method == DIST_POOLING:
+      self._decimate_dist_pooling()
+    elif method == DIST_VW:
+      if not self._decimate_dist_vw():
+        method = f"{DIST_VW}->{DIST_STRIDE}"
+        self._decimate_dist_stride()
+    else:
+      self._decimate_dist_stride()
 
-    # Stride the middle
+    t1 = time.perf_counter()
+    len_after = len(self.history_dist)
+    self.decimation_log.append((t1, f"Dist({method})", t1 - t0, len_before, len_after, ""))
+
+  def _decimate_dist_stride(self):
+    """Weighted Striding."""
+    # (v1, w1), (v2, w2)
+    start = self.history_dist[0]
+    end = self.history_dist[-1]
     middle = self.history_dist[1:-1]
 
-    # Alternate offset (0 or 1) to prevent systematic aliasing
-    strided_middle = middle[self.stride_offset :: 2]
-    self.stride_offset = 1 - self.stride_offset  # Toggle
+    new_middle = []
+    for i in range(0, len(middle) - 1, 2):
+      d1 = middle[i]
+      d2 = middle[i + 1]
 
-    self.history_dist = [start_val] + strided_middle + [end_val]
+      # Merge Weight
+      w_total = d1[1] + d2[1]
+      # Alternate Value
+      v_keep = d1[0] if self.stride_offset == 0 else d2[0]
+
+      new_middle.append((v_keep, w_total))
+
+    if len(middle) % 2:
+      new_middle.append(middle[-1])
+
+    self.stride_offset = 1 - self.stride_offset
+    self.history_dist = [start] + new_middle + [end]
+
+  def _decimate_dist_pooling(self):
+    """Weighted Pooling."""
+    new_dist = []
+    for i in range(0, len(self.history_dist) - 1, 2):
+      d1 = self.history_dist[i]
+      d2 = self.history_dist[i + 1]
+      w_total = d1[1] + d2[1]
+      v_avg = (d1[0] * d1[1] + d2[0] * d2[1]) / w_total if w_total > 0 else 0
+      new_dist.append((v_avg, w_total))
+
+    if len(self.history_dist) % 2:
+      new_dist.append(self.history_dist[-1])
+
+    self.history_dist = new_dist
+
+  def _decimate_dist_vw(self):
+    """VW on CDF (Shape preserving)."""
+    # 1. Build CDF (cum_weight, value)
+    points = []
+    cum_w = 0.0
+    for v, w in self.history_dist:
+      points.append((cum_w, v))
+      cum_w += w
+
+    n = len(points)
+    target = n // 2
+    if n < 4:
+      return False
+
+    heap = []
+    left = list(range(-1, n - 1))
+    right = list(range(1, n + 1))
+    valid = [True] * n
+    # Store original weights to modify later?
+    # Actually we construct new list at end.
+    # We need to accumulate dropped weights.
+    # To do this simply in one pass, we can assume 'valid' check implies merge.
+
+    # Simple VW logic for removal decision
+    def calc_area(i):
+      l, r = left[i], right[i]
+      if l == -1 or r == n:
+        return float("inf")
+      return 0.5 * abs(
+        points[l][0] * (points[i][1] - points[r][1])
+        + points[i][0] * (points[r][1] - points[l][1])
+        + points[r][0] * (points[l][1] - points[i][1])
+      )
+
+    for i in range(n):
+      heapq.heappush(heap, (calc_area(i), i))
+
+    removed_indices = set()
+    removed = 0
+    while removed < (n - target) and heap:
+      area, idx = heapq.heappop(heap)
+      if not valid[idx]:
+        continue
+      valid[idx] = False
+      removed_indices.add(idx)
+      removed += 1
+      l, r = left[idx], right[idx]
+      if l != -1:
+        right[l] = r
+        heapq.heappush(heap, (calc_area(l), l))
+      if r != n:
+        left[r] = l
+        heapq.heappush(heap, (calc_area(r), r))
+
+    if removed == 0:
+      return False
+
+    # Reconstruction with Weight Distribution
+    # If point i is removed, its weight (history_dist[i][1]) needs to move.
+    # Simple heuristic: Move to nearest neighbor by value index.
+
+    new_dist = []
+    pending_weight = 0.0
+
+    for i in range(n):
+      val, w = self.history_dist[i]
+      if valid[i]:
+        # Add any pending weight from removed left neighbors
+        # (This implies strictly moving weight right, which is simple and energy preserving)
+        # Alternatively, could distribute. Let's strictly accumulate right for O(N).
+        new_dist.append((val, w + pending_weight))
+        pending_weight = 0.0
+      else:
+        pending_weight += w
+
+    # If trailing weight, add to last
+    if pending_weight > 0 and new_dist:
+      last = new_dist[-1]
+      new_dist[-1] = (last[0], last[1] + pending_weight)
+
+    self.history_dist = new_dist
+    return True
+
+  def _get_weighted_percentile(self, target_q, sorted_samples):
+    """
+    Calculate percentile from list of (value, weight).
+    target_q: 0.0 to 1.0
+    """
+    if not sorted_samples:
+      return 0.0
+
+    total_weight = sum(s[1] for s in sorted_samples)
+    if total_weight == 0:
+      return 0.0
+
+    target_sum = total_weight * target_q
+    running_sum = 0.0
+
+    for v, w in sorted_samples:
+      running_sum += w
+      if running_sum >= target_sum:
+        return v
+    return sorted_samples[-1][0]
 
   @property
   def format_dict(self):
@@ -271,20 +535,32 @@ class PercentileTQDM(tqdm):
 
     is_finished = d["total"] is not None and d["n"] >= d["total"]
 
-    # If finished, ensure we use the sorted global history for final accuracy
-    if is_finished and self.history_dist:
-      # Ensure it's sorted (since we use lazy sort)
-      self.history_dist.sort()
-      samples = self.history_dist
-    else:
-      samples = sorted(self.recent_speeds)
+    # Calculate Percentiles
+    v_lo, v_hi = 0, 0
 
-    if len(samples) < 3:
+    if is_finished:
+      # Use Full Global History (Tails + Body)
+      # Construct ad-hoc sorted list for calc
+      combined = []
+      # Add tails (negated min)
+      combined.extend([(-x, 1) for x in self.tail_min_heap])
+      combined.extend(self.history_dist)
+      combined.extend([(x, 1) for x in self.tail_max_heap])
+      combined.sort()  # Sort by value
+
+      if combined:
+        v_lo = self._get_weighted_percentile(self.q_lo, combined)
+        v_hi = self._get_weighted_percentile(self.q_hi, combined)
+
+    elif self.recent_speeds:
+      # Use Sliding Window
+      sorted_recent = sorted(self.recent_speeds)
+      n = len(sorted_recent)
+      v_lo = sorted_recent[int(n * self.q_lo)]
+      v_hi = sorted_recent[int(n * self.q_hi)]
+
+    if v_hi == 0:
       return d
-
-    n_samples = len(samples)
-    v_lo = samples[int(n_samples * self.q_lo)]
-    v_hi = samples[int(n_samples * self.q_hi)]
 
     if is_finished:
       d["eta_lo"] = "00:00"
@@ -331,7 +607,7 @@ class PercentileTQDM(tqdm):
   def _draw_sparkline(self, data, width=60):
     if not data:
       return "", 0, 0
-    # Data is list of (min, max, avg) tuples. Use avg.
+    # Data is list of (min, max, avg, w). Use avg.
     avg_data = [d[2] for d in data]
 
     min_v, max_v = min(avg_data), max(avg_data)
@@ -365,7 +641,7 @@ class PercentileTQDM(tqdm):
     if show_range:
       raise NotImplementedError("Candlestick rendering not yet implemented")
 
-    # Data is list of (min, max, avg). Use avg.
+    # Data is list of (min, max, avg, w). Use avg.
     series_data = [d[2] for d in data]
 
     bucket_size = max(1, math.ceil(len(series_data) / width))
@@ -457,8 +733,9 @@ class PercentileTQDM(tqdm):
     if not data:
       return "", 0, 0
 
-    # data can be list of floats (if inverted in slow mode) or list of tuples
+    # data is list of tuples (MMOF) or floats
     if isinstance(data[0], tuple):
+      # Use Avg
       series_data = [d[2] for d in data]
     else:
       series_data = data
@@ -506,13 +783,15 @@ class PercentileTQDM(tqdm):
     return "\n".join(rows), min_val_disp, max_val_disp
 
   def _print_analysis(self):
-    # Prepare Data: Inject global extrema to ensure range is accurate
-    # We do this on a copy to avoid mutating the live history if we were still running (though we are closed)
-    display_dist = list(self.history_dist)
-    if self.total_samples > 0:
-      display_dist.append(self.global_min)
-      display_dist.append(self.global_max)
-    display_dist.sort()
+    # Construct final distribution view
+    # 1. Start with Body
+    final_dist = list(self.history_dist)
+    # 2. Add Tails (with weight 1)
+    final_dist.extend([(-x, 1) for x in self.tail_min_heap])
+    final_dist.extend([(x, 1) for x in self.tail_max_heap])
+
+    # Sort for histogram
+    final_dist.sort()
 
     # Determine Terminal Width
     try:
@@ -520,25 +799,33 @@ class PercentileTQDM(tqdm):
     except:
       term_cols = 80
 
-    # Calculate chart width (leave room for labels ~30 chars)
+    # Leave room for labels
     chart_width = max(40, term_cols - 30)
+    bar_width = min(60, term_cols - 25)
 
     count = self.total_samples
-    info_str = (
-      f"{count} samples (Compression: {count / len(self.history_series):.1f}x)"
-      if len(self.history_series) > 0
-      else f"{count} samples"
-    )
-    if self.log_scale:
-      info_str += " [Log/Asinh]"
+    info_str = [f"{count} samples"]
+
+    if len(self.history_series) > 0:
+      info_str.append(f"(Compression: {count / len(self.history_series):.1f}x)")
 
     # Internal Stats Instrumentation
-    if self.n_compactions > 0:
-      avg_time = (sum(self.decimation_times) / len(self.decimation_times)) * 1000
-      total_time = sum(self.decimation_times) * 1000
-      info_str += f"\n[Internal] Compactions: {self.n_compactions} (VW: {self.n_vw_compactions}) | Overhead: {total_time:.2f}ms (Avg: {avg_time:.3f}ms)"
+    if self.decimation_log:
+      n_dec_types = {}
+      for dec_t in {x[1] for x in self.decimation_log}:
+        n_dec_types[dec_t] = [x for x in self.decimation_log if dec_t == x[1]]
 
-    print(f"\n{info_str}")
+      # Just print all distinct types found
+      stats_strs = []
+      for dt, logs in n_dec_types.items():
+        n = len(logs)
+        t_total = sum(x[2] for x in logs) * 1000
+        t_avg = t_total / n
+        stats_strs.append(f"{dt}: {n}x, {t_total:.2f}ms (Avg {t_avg:.3f})")
+
+      info_str.append(f"[{', '.join(stats_strs)}]")
+
+    print(*info_str)
 
     min_s_series = self.global_min
     max_s_series = self.global_max
@@ -547,7 +834,7 @@ class PercentileTQDM(tqdm):
       line, _, _ = self._draw_sparkline(self.history_series, width=chart_width)
       print(f"Speed: {min_s_series:.2f} [{line}] {max_s_series:.2f} it/s")
     else:
-      print(f"Speed over Time (Left=Start):")
+      print(f"Speed over Time (Left=Start, Log/Asinh Scale):" if self.log_scale else f"Speed over Time (Left=Start):")
 
       if min_s_series < 1.0 and max_s_series > 1.0:  # Both s/it and it/s
         up_rows, down_rows, peak_it, peak_sit = self._draw_dual_axis_chart(self.history_series, width=chart_width)
@@ -567,6 +854,7 @@ class PercentileTQDM(tqdm):
         if max_s_series < 1.0 and max_s_series > 0:
           # Slow Mode: Invert to s/it
           # Extract Avgs and Invert
+          # Note: history_series contains tuples (min, max, avg, w)
           samples = [1.0 / d[2] for d in self.history_series if d[2] > 0]
           unit = "s/it"
         else:
@@ -585,31 +873,35 @@ class PercentileTQDM(tqdm):
         print(f"{'':>{lbl_w}} |{'_' * len(rows[-1])}")
 
     if not self.compact_report:
-      print(f"\nSpeed Distribution:")
+      print()
+      print(f"Speed Distribution (Log/Asinh Scale):" if self.log_scale else "Speed Distribution:")
 
-    if not display_dist:
+    if not final_dist:
       return
 
-    min_s = display_dist[0]
-    max_s = display_dist[-1]
+    # Use values for range
+    min_s = final_dist[0][0]
+    max_s = final_dist[-1][0]
 
     buckets = 6 if self.compact_report else 20
 
     if self.log_scale:
       lin_w = self._get_linear_width()
-      sym_data = [self._speed_to_sym_log(s) for s in display_dist]
-      scaled_data = [math.asinh(v / lin_w) for v in sym_data]
-      min_scaled = min(scaled_data)
-      max_scaled = max(scaled_data)
+      # (val, weight) tuples
+      sym_data = [(self._speed_to_sym_log(d[0]), d[1]) for d in final_dist]
+      scaled_data = [(math.asinh(d[0] / lin_w), d[1]) for d in sym_data]
+
+      min_scaled = min(d[0] for d in scaled_data)
+      max_scaled = max(d[0] for d in scaled_data)
       if min_scaled == max_scaled:
         max_scaled += 1e-6
 
       interval = (max_scaled - min_scaled) / buckets
       counts = [0] * buckets
-      for val in scaled_data:
-        idx = int((val - min_scaled) / interval)
+      for v, w in scaled_data:
+        idx = int((v - min_scaled) / interval)
         idx = min(idx, buckets - 1)
-        counts[idx] += 1
+        counts[idx] += w  # Aggregate weights!
 
       def get_label(i):
         val_scaled = min_scaled + (i * interval)
@@ -624,10 +916,10 @@ class PercentileTQDM(tqdm):
       if interval == 0:
         interval = 1
       counts = [0] * buckets
-      for s in display_dist:
-        idx = int((s - min_s) / interval)
+      for v, w in final_dist:
+        idx = int((v - min_s) / interval)
         idx = min(idx, buckets - 1)
-        counts[idx] += 1
+        counts[idx] += w
 
       def get_label(i):
         val = min_s + (i * interval)
@@ -635,17 +927,14 @@ class PercentileTQDM(tqdm):
           return f"{1 / val:5.2f} s/it"
         return f"{val:5.2f}+ it/s"
 
-    max_count = max(counts)
+    max_count = max(counts) if counts else 0
     block_char = "█"
-
-    # Dynamic Bar Width
-    bar_width = min(60, term_cols - 25)
 
     for i, count in enumerate(counts):
       if count == 0:
         continue
       label = get_label(i)
-      bar_len = int((count / max_count) * bar_width)
+      bar_len = int((count / max_count) * bar_width) if max_count > 0 else 0
       bar = block_char * bar_len
       print(f"{label:>15} | {bar:<{bar_width}} ({count})")
 
@@ -658,24 +947,43 @@ def demo_mode():
   parser.add_argument("--window", type=int, default=1000, help="Sliding window size")
   parser.add_argument("--history", type=int, default=4000, help="How much history to keep")
   parser.add_argument("--compact", action="store_true", help="Use compact report mode")
-  parser.add_argument("--log", action="store_true", help="Use Asinh (Symmetric Log) scale")
-  parser.add_argument("--width", type=float, default=None, help="Linear width for Asinh scale")
-  parser.add_argument("--simple", action="store_true", help="Use simple random noise")
-  parser.add_argument("--vw", action="store_true", help="Enable Visvalingam-Whyatt decimation")
-  parser.add_argument("--threshold", type=float, default=2.0, help="Threshold (s/it) for Visvalingam-Whyatt decimation")
-  args = parser.parse_args()
+  parser.add_argument("--seed", action="store_true", help="Use fixed random seed (42)")
+  parser.add_argument("--tail", type=int, default=100, help="Tail buffer size")
 
-  print(f"Starting Demo: {args.total} items (Log: {args.log}, VW: {args.vw}, Avg. Sleep: {args.sleep}s)")
+  # Mutually Exclusive Group for Scale
+  scale_group = parser.add_mutually_exclusive_group()
+  scale_group.add_argument("--log", action="store_true", help="Use Asinh (Symmetric Log) scale (Default)")
+  scale_group.add_argument("--linear", action="store_true", help="Use Linear scale")
+
+  parser.add_argument("--width", type=float, default=None, help="Linear width for Asinh scale")
+  parser.add_argument("--simple", action="store_true", help="Demo with simple random noise rather than a pattern")
+
+  # Strategies
+  parser.add_argument("--series-strat", choices=[SERIES_POOLING, SERIES_LTTB, SERIES_VW], default=SERIES_POOLING)
+  parser.add_argument("--dist-strat", choices=[DIST_STRIDE, DIST_POOLING, DIST_VW], default=DIST_STRIDE)
+  parser.add_argument("--threshold", type=float, default=2.0, help="Threshold (s/it) for expensive algorithms")
+
+  args = parser.parse_args()
+  if args.seed:
+    random.seed(42)
+
+  use_log = True
+  if args.linear:
+    use_log = False
+
+  print(f"Starting Demo: {args.total} items (Log: {use_log}, Series: {args.series_strat}, Dist: {args.dist_strat})")
 
   with PercentileTQDM(
     range(args.total),
     window_size=args.window,
     history_limit=args.history,
+    tail_size=args.tail,
     compact_report=args.compact,
-    log_scale=args.log,
+    log_scale=use_log,
     linear_width=args.width,
-    enable_vw=args.vw,
-    vw_threshold=args.threshold,
+    series_strategy=args.series_strat,
+    dist_strategy=args.dist_strat,
+    smart_threshold=args.threshold,
   ) as pbar:
     for i in pbar:
       sleep = args.sleep
@@ -692,7 +1000,7 @@ def demo_mode():
         elif 0.35 <= progress < 0.5:
           sleep = args.sleep
         else:
-          sleep = random.uniform(args.sleep, args.sleep * 10)
+          sleep = random.uniform(args.sleep, args.sleep * 5)
       time.sleep(sleep)
 
 
