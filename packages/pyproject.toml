@@ -10,14 +10,13 @@ dependencies = [
   "cattrs",
   "duckdb",
   "orjson",
-  "orjsonl",
-  # "duckdb[all]",
+  "duckdb[all]",
   "geocoder@https://github.com/AlexBlandin/geocoder3.git",
-  "yt-dlp[default,curl-cffi]>=2025.11.12",
+  "yt-dlp[default,curl-cffi]>=2026.8.19",
 ]
 
 [dependency-groups]
-dev = ["ruff"]
+dev = ["ruff", "ty", "zuban"]
 
 [project.optional-dependencies]
 cli = [
@@ -74,6 +73,7 @@ handy = [
   "more-itertools",
   "sortedcontainers",
   "typing-extensions",
+  "imgui-bundle[full]",
 ]
 parsing = [
   "parse",
@@ -121,7 +121,6 @@ visual = [
   "Pillow",
   # "dtreeviz",
   # "graphviz",
-  # "dearpygui",
   "holoviews", # holoviz
   # "pygwalker", # quickjs build error
   "matplotlib",

@@ -9,7 +9,7 @@ authors = [{ name = "AlexBlandin" }]
 dependencies = []
 
 [dependency-groups]
-dev = ["ruff"]
+dev = ["ruff", "ty", "zuban"]
 
 [project.urls]
 Documentation = "https://github.com/alexblandin/short.hand#readme"
@@ -42,6 +42,9 @@ ignore = [
   "COM819", # ruff format
   "ISC001", # ruff format
   "ISC002", # ruff format
+]
+unfixable = [
+  "F401", # don't auto-remove unused imports
 ]
 
 [tool.ruff.lint.pydocstyle]

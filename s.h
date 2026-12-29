@@ -61,6 +61,57 @@ typedef int8_t s8;
 typedef double f64;
 typedef float f32;
 
+typedef size_t    usize;
+typedef ptrdiff_t size;
+typedef uintptr_t uptr;
+
+
+#define countof(a)    (size)(sizeof(a) / sizeof(*(a)))
+#define lengthof(s)   (countof(s) - 1)
+#define new(a, t, n)  (t *)alloc(a, sizeof(t), _Alignof(t), n)
+
+/* utf8 string, excludes null, must convert to c-string at external boundaries */
+#define str(s) (s8){(u8 *)s, lengthof(s)}
+typedef struct {
+  u8 *data; 
+  size len;
+} s8;
+
+/* a basic (left, right) pair tuple type, use .left and .right */
+#define pair(left_t, right_t)          \
+    struct pair_##left_t##_##right_t { \
+        left_t left;                   \
+        right_t right;                 \
+    }
+/* the basic result/either/maybe tagged union */
+#define result(name, val_t, err_t) \
+    struct name {                  \
+        bool ok;                   \
+        union {                    \
+            val_t val;             \
+            err_t err;             \
+        };                         \
+    }
+#define OK(name, v) \
+    (struct name) { .ok = true, .val = (v) }
+#define ERR(name, e) \
+    (struct name) { .err = (e) }
+#define result(name, val_t, err_t) struct name { bool ok; union { val_t val; err_t err; }; }
+#define OK(name, v)  (struct name){.ok = true, .val = (v)}
+#define ERR(name, e) (struct name){.err = (e)}
+/*
+// can use an enum ERRCODE, etc.
+result(foo, int, const char*) bar(int x) { return OK(foo, x * 2); }
+int baz(int n) {
+    auto x = bar(n);
+    if (x.ok) {
+        printf("bar(5) = OK(%d)\n", x.val);
+    } else {
+        printf("bar(5) = ERR(%s)\n", x.err);
+    }
+}
+*/
+
 /* fallback bool defs */
 #ifndef bool
 #ifdef _Bool
@@ -93,6 +144,24 @@ typedef float f32;
 
 /* zero all bytes of source according to sizeof(src) */
 #define zero(src) memset(&src, 0, sizeof(src))
+
+#ifndef assert
+#ifdef DEBUG
+#if __GNUC__
+#define assert(c) while (!(c)) __builtin_unreachable()
+#elif _MSC_VER
+#define assert(c) if (!(c)) __debugbreak()
+#else
+#define assert(c) if (!(c)) *(volatile int *)0 = 0
+#endif
+#else
+#if __GNUC__
+#define assert(c) while (!(c)) __builtin_unreachable()
+#else
+#define assert(c)
+#endif
+#endif
+#endif
 
 #ifndef swap
 #define swap(a, b) (((a) ^= (b)), ((b) ^= (a)), ((a) ^= (b)))
@@ -327,6 +396,42 @@ void seed_rng() {
   _unseeded = false;
 }
 
+/* https://www.jandrewrogers.com/2019/02/12/fast-perfect-hashing/ */
+/* // commented out since I've not put the intrinsics guard in nor immintrin.h / intrin.h + isa_availability.h includes
+//#include <intrin.h>
+//#include <isa_availability.h> // __isa_enabled, __ISA_AVAILABLE_*
+//extern "C" long __isa_enabled;
+
+// 64-bit perfect hash
+uint64_t hash64(uint64_t key) {
+    __m128i hash_64 = _mm_set1_epi64x(key);
+    hash_64 = _mm_aesenc_si128(hash_64, _mm_set1_epi32(0xDEADBEEF));
+    hash_64 = _mm_aesenc_si128(hash_64, _mm_set1_epi32(0xDEADBEEF));
+    return *reinterpret_cast<uint64_t*>(&hash_64);
+}
+
+// 32-bit perfect hash
+uint32_t hash32(uint32_t key) {
+    __m128i hash_32 = _mm_set1_epi32(key);
+    hash_32 = _mm_aesenc_si128(hash_32, _mm_set1_epi32(0xDEADBEEF));
+    return *reinterpret_cast<uint32_t*>(&hash_32);
+}
+
+// 16-bit perfect hash
+uint16_t hash16(uint16_t key) {
+    __m128i hash_16 = _mm_set1_epi16(key);
+    hash_16 = _mm_aesenc_si128(hash_16, _mm_set1_epi32(0xDEADBEEF));
+    return *reinterpret_cast<uint16_t*>(&hash_16);
+}
+
+// 8-bit perfect hash
+uint8_t hash8(uint8_t key) {
+    __m128i hash_8 = _mm_set1_epi8(key);
+    hash_8 = _mm_aesenc_si128(hash_8, _mm_set1_epi32(0xDEADBEEF));
+    return *reinterpret_cast<uint8_t*>(&hash_8);
+}
+*/
+
 /* Regehr and Cordes make this clean https://blog.regehr.org/archives/1063 https://stackoverflow.com/a/776523 */
 static inline u32 rotl32(u32 n, u32 c) {
   const u32 mask = (CHAR_BIT * sizeof(n) - 1);
@@ -352,7 +457,7 @@ static inline u64 rotr64(u64 n, u64 c) {
   return (n >> c) | (n << ((-c) & mask));
 }
 
-/* Justine Tunney here to save the day https://justine.lol/endian.html */
+/* https://justine.lol/endian.html */
 #ifndef COSMOPOLITAN_H_
 #define READ16LE(P) ((255 & (P)[1]) << 8 | (255 & (P)[0]))
 #define READ16BE(P) ((255 & (P)[0]) << 8 | (255 & (P)[1]))
